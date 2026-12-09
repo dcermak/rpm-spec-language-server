@@ -47,7 +47,9 @@ jobs:
           dnf install -y --setopt=tsflags= rpm
           # python3 required for sqlite3 module
           # git required for codecov
-          dnf install -y pipx python3-rpm python3 git
+          # compilers and headers for dependencies without wheels for
+          # the (possibly brand-new) Fedora Python, e.g. cffi, librt
+          dnf install -y pipx python3-rpm python3 git gcc python3-devel libffi-devel
 
       - run: pipx install poetry
         env:
