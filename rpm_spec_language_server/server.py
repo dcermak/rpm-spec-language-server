@@ -1,5 +1,7 @@
 import os.path
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from importlib import metadata
 from typing import Optional, Union, overload
 from urllib.parse import unquote, urlparse
@@ -39,6 +41,7 @@ from lsprotocol.types import (
     SymbolInformation,
     TextDocumentIdentifier,
     TextDocumentItem,
+    TextEdit,
 )
 from pygls.lsp.server import LanguageServer
 from specfile.exceptions import RPMException
@@ -58,6 +61,53 @@ from rpm_spec_language_server.util import (
     position_from_match,
     spec_from_text,
 )
+
+#: Matches the macro or tag name that is being typed at the end of a line
+#: (i.e. the text before the cursor). A macro may be prefixed with ``%``,
+#: ``%{``, ``%{?``, ``%{!?``, etc. An escaped ``%%`` does not start a macro.
+_COMPLETION_TOKEN_RE = re.compile(r"(?:(?<!%)(?P<prefix>%\{?[?!]*))?(?P<word>\w*)$")
+
+#: A completion candidate: the bare name (macros without the leading ``%``)
+#: and its optional documentation
+_Candidate = tuple[str, Optional[str]]
+
+
+@dataclass(frozen=True)
+class CompletionToken:
+    """The (partial) macro or tag name in front of the cursor which a
+    completion request should complete.
+
+    """
+
+    #: the macro prefix (e.g. ``%`` or ``%{?``) or an empty string for a
+    #: plain word
+    prefix: str
+
+    #: the part of the name that has already been typed
+    word: str
+
+    #: range of ``prefix + word`` in the document (in client units), ends at
+    #: the cursor
+    range: Range
+
+
+def _filter_by_prefix(
+    candidates: Sequence[_Candidate], word: str, case_sensitive: bool = False
+) -> tuple[list[_Candidate], bool]:
+    """Return the candidates whose name starts with ``word`` (ignoring case
+    unless ``case_sensitive`` is set) and whether any candidate has been
+    dropped.
+
+    """
+    if not word:
+        return list(candidates), False
+
+    if case_sensitive:
+        matching = [c for c in candidates if c[0].startswith(word)]
+    else:
+        folded = word.casefold()
+        matching = [c for c in candidates if c[0].casefold().startswith(folded)]
+    return matching, len(matching) < len(candidates)
 
 
 class RpmSpecLanguageServer(LanguageServer):
@@ -96,9 +146,68 @@ class RpmSpecLanguageServer(LanguageServer):
             return self._client_info.name.lower().startswith("code")
         return False
 
-    def macro_and_scriptlet_completions(
-        self, with_percent: bool
-    ) -> list[CompletionItem]:
+    def completion_token_at(
+        self, text_document: TextDocumentIdentifier, position: Position
+    ) -> CompletionToken:
+        """Find the (partial) macro or tag name directly in front of
+        ``position`` in the document. If the document cannot be read, an empty
+        token at ``position`` is returned.
+
+        """
+        empty = CompletionToken(
+            prefix="", word="", range=Range(start=position, end=position)
+        )
+        try:
+            document = self.workspace.get_text_document(text_document.uri)
+            lines = document.lines
+        except OSError:
+            return empty
+
+        if position.line >= len(lines):
+            return empty
+
+        codec = document.position_codec
+        # pass a copy, position_from_client_units can modify its argument
+        cursor = codec.position_from_client_units(
+            lines, Position(line=position.line, character=position.character)
+        )
+        line = lines[cursor.line].rstrip("\r\n")
+        if not (match := _COMPLETION_TOKEN_RE.search(line[: cursor.character])):
+            return empty
+
+        start = cursor.character - len(match.group(0))
+        return CompletionToken(
+            prefix=match.group("prefix") or "",
+            word=match.group("word"),
+            range=codec.range_to_client_units(
+                lines,
+                Range(
+                    start=Position(line=cursor.line, character=start),
+                    end=Position(line=cursor.line, character=cursor.character),
+                ),
+            ),
+        )
+
+    def _macro_candidates(self) -> list[_Candidate]:
+        candidates: list[_Candidate] = [
+            (key[1:], value)
+            for key, value in self.auto_complete_data.scriptlets.items()
+        ]
+        candidates.extend((keyword[1:], None) for keyword in self._CONDITION_KEYWORDS)
+        candidates.extend((macro.name, None) for macro in self.macros)
+        return candidates
+
+    def macro_completions(
+        self, with_percent: bool, token: Optional[CompletionToken] = None
+    ) -> tuple[list[CompletionItem], bool]:
+        """Create completion items for macros, scriptlets and conditionals.
+
+        If ``token`` is given, then only items starting with the already typed
+        word are returned and each item gets a ``textEdit`` that replaces the
+        whole token (including the ``%``). The second element of the returned
+        tuple indicates whether items have been dropped by this filtering.
+
+        """
         # vscode does weird things with completions and sometimes needs the % to
         # be written in front of macros and sometimes not.
         # Other clients (lsp-mode.el, eglot.el, vim) on the other hand do not
@@ -108,22 +217,62 @@ class RpmSpecLanguageServer(LanguageServer):
         if not self.is_vscode_connected:
             with_percent = True
 
-        return (
-            [
-                CompletionItem(
-                    label=key if with_percent else key[1:], documentation=value
-                )
-                for key, value in self.auto_complete_data.scriptlets.items()
-            ]
-            + [
-                CompletionItem(label=keyword if with_percent else keyword[1:])
-                for keyword in self._CONDITION_KEYWORDS
-            ]
-            + [
-                CompletionItem(label=f"%{macro.name}" if with_percent else macro.name)
-                for macro in self.macros
-            ]
+        candidates, filtered = _filter_by_prefix(
+            self._macro_candidates(), token.word if token else ""
         )
+
+        def make_item(name: str, documentation: Optional[str]) -> CompletionItem:
+            label = f"%{name}" if with_percent else name
+            if token is None:
+                return CompletionItem(label=label, documentation=documentation)
+
+            # the filter text has to match the text in the edit's range, which
+            # may or may not include the % (or %{ etc.)
+            if token.prefix:
+                filter_text = new_text = f"{token.prefix}{name}"
+            else:
+                filter_text, new_text = name, f"%{name}"
+            return CompletionItem(
+                label=label,
+                documentation=documentation,
+                filter_text=filter_text,
+                text_edit=TextEdit(range=token.range, new_text=new_text),
+            )
+
+        return [make_item(name, doc) for name, doc in candidates], filtered
+
+    def macro_and_scriptlet_completions(
+        self, with_percent: bool
+    ) -> list[CompletionItem]:
+        return self.macro_completions(with_percent)[0]
+
+    def tag_completions(
+        self, token: CompletionToken, trigger_char: Optional[str] = None
+    ) -> tuple[list[CompletionItem], bool]:
+        """Create completion items for preamble and dependency tags starting
+        with the typed part of ``token`` (ignoring case, as rpm does), each
+        with a ``textEdit`` replacing ``token``. If nothing has been typed
+        (i.e. the document is not in sync), then fall back to tags starting
+        with ``trigger_char``. The second element of the returned tuple
+        indicates whether items have been dropped by the filtering.
+
+        """
+        tags = list(self.auto_complete_data.tags.items())
+        if token.word or not trigger_char:
+            candidates, filtered = _filter_by_prefix(tags, token.word)
+        else:
+            candidates, filtered = _filter_by_prefix(
+                tags, trigger_char, case_sensitive=True
+            )
+        return [
+            CompletionItem(
+                label=tag,
+                documentation=doc,
+                filter_text=tag,
+                text_edit=TextEdit(range=token.range, new_text=tag),
+            )
+            for tag, doc in candidates
+        ], filtered
 
     @property
     def trigger_characters(self) -> list[str]:
@@ -307,6 +456,15 @@ def create_rpm_lang_server(
             None if params.context is None else params.context.trigger_character
         )
 
+        # The token in front of the cursor is replaced via textEdit, so that
+        # the result does not depend on the client's idea of word boundaries
+        # (which usually do not include the %). The items are also
+        # pre-filtered by the already typed prefix; if that removes anything,
+        # the list is marked as incomplete so that the client re-queries
+        # once the prefix changes.
+        token = server.completion_token_at(params.text_document, params.position)
+        LOGGER.debug("Completing token %s", token)
+
         # we are *not* in the preamble or a %package foobar section
         # only complete macros
         if not (
@@ -320,12 +478,10 @@ def create_rpm_lang_server(
                 trigger_char,
             )
             if (trigger_char and trigger_char == "%") or trigger_char is None:
-                return CompletionList(
-                    is_incomplete=False,
-                    items=server.macro_and_scriptlet_completions(
-                        with_percent=trigger_char is None
-                    ),
+                items, filtered = server.macro_completions(
+                    with_percent=trigger_char is None, token=token
                 )
+                return CompletionList(is_incomplete=filtered, items=items)
             return CompletionList(is_incomplete=False, items=[])
 
         # we are in a package section => we can return preamble and dependency
@@ -336,34 +492,27 @@ def create_rpm_lang_server(
             LOGGER.debug(
                 "Sending completions for %package/preamble without a trigger_character"
             )
-            return CompletionList(
-                is_incomplete=False,
-                items=[
-                    CompletionItem(label=key, documentation=value)
-                    for key, value in server.auto_complete_data.tags.items()
-                ]
-                + server.macro_and_scriptlet_completions(with_percent=True),
-            )
+            items, filtered = server.macro_completions(with_percent=True, token=token)
+            # tags cannot follow a %
+            if not token.prefix:
+                tags, tags_filtered = server.tag_completions(token)
+                items = tags + items
+                filtered = filtered or tags_filtered
+            return CompletionList(is_incomplete=filtered, items=items)
 
         if trigger_char == "%":
             LOGGER.debug("Sending completions for %package/premable triggered by %")
-            return CompletionList(
-                is_incomplete=False,
-                items=server.macro_and_scriptlet_completions(with_percent=False),
-            )
+            items, filtered = server.macro_completions(with_percent=False, token=token)
+            return CompletionList(is_incomplete=filtered, items=items)
         else:
             LOGGER.debug(
                 "Sending completions for %package/premable triggered by %s",
                 trigger_char,
             )
-            return CompletionList(
-                is_incomplete=False,
-                items=[
-                    CompletionItem(label=key, documentation=value)
-                    for key, value in server.auto_complete_data.tags.items()
-                    if key.startswith(trigger_char)
-                ],
-            )
+            # the trigger character should be part of the token, fall back to
+            # it if the document is not in sync
+            items, filtered = server.tag_completions(token, trigger_char)
+            return CompletionList(is_incomplete=filtered, items=items)
 
     @rpm_spec_server.feature(TEXT_DOCUMENT_DOCUMENT_SYMBOL)
     def spec_symbols(

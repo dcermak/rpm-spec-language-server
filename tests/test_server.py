@@ -29,6 +29,7 @@ from lsprotocol.types import (
     TextDocumentContentChangeWholeDocument,
     TextDocumentIdentifier,
     TextDocumentItem,
+    TextEdit,
     VersionedTextDocumentIdentifier,
 )
 from pygls.lsp.server import LanguageServer
@@ -360,9 +361,101 @@ def test_autocomplete(
         ),
     ).result()
 
-    assert isinstance(resp, CompletionList) and not resp.is_incomplete
+    assert isinstance(resp, CompletionList)
+    # completions triggered by a tag's first letter are filtered by it
+    assert resp.is_incomplete == (
+        ctx is not None and ctx.trigger_character not in (None, "%")
+    )
 
     checker(resp)
+
+
+@pytest.mark.parametrize(
+    "client_server,position,ctx,expected_range,expected_items,is_incomplete",
+    [
+        # %pr| in %prep => everything starting with %pr, replacing %pr
+        (
+            None,
+            Position(line=11, character=3),
+            None,
+            Range(start=Position(11, 0), end=Position(11, 3)),
+            {"%prep": ("%prep", "%prep")},
+            True,
+        ),
+        # %{_bin| in %install => the braces are kept
+        (
+            None,
+            Position(line=21, character=27),
+            None,
+            Range(start=Position(21, 21), end=Position(21, 27)),
+            {"%_bindir": ("%{_bindir", "%{_bindir")},
+            True,
+        ),
+        # Na| in the preamble => tags are matched ignoring case and macros
+        # get their % inserted
+        (
+            None,
+            Position(line=0, character=2),
+            None,
+            Range(start=Position(0, 0), end=Position(0, 2)),
+            {"Name": ("Name", "Name")},
+            True,
+        ),
+        # vscode gets labels without % but the % is still replaced
+        (
+            "Code",
+            Position(line=11, character=1),
+            CompletionContext(
+                trigger_character="%",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+            Range(start=Position(11, 0), end=Position(11, 1)),
+            {"prep": ("%prep", "%prep")},
+            False,
+        ),
+    ],
+    indirect=["client_server"],
+)
+def test_autocomplete_text_edit(
+    client_server: CLIENT_SERVER_T,
+    position: Position,
+    ctx: Optional[CompletionContext],
+    expected_range: Range,
+    expected_items: dict[str, tuple[str, str]],
+    is_incomplete: bool,
+) -> None:
+    client, _ = client_server
+    open_spec_file(client, (path := "/home/me/specs/hello_world.spec"), _HELLO_SPEC)
+    sleep(_SLEEP_TIMEOUT)
+
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=position,
+            context=ctx,
+        ),
+    ).result()
+
+    assert isinstance(resp, CompletionList)
+    assert resp.is_incomplete == is_incomplete
+    assert resp.items
+
+    line = _HELLO_SPEC.splitlines()[position.line]
+    typed = line[expected_range.start.character : expected_range.end.character]
+    for item in resp.items:
+        assert isinstance(item.text_edit, TextEdit)
+        assert item.text_edit.range == expected_range
+        # clients filter the text in the edit's range against the filter text
+        assert item.filter_text is not None
+        assert item.filter_text.casefold().startswith(typed.casefold())
+
+    items = {item.label: item for item in resp.items}
+    for label, (new_text, filter_text) in expected_items.items():
+        assert label in items
+        assert isinstance((text_edit := items[label].text_edit), TextEdit)
+        assert text_edit.new_text == new_text
+        assert items[label].filter_text == filter_text
 
 
 @pytest.mark.parametrize(
