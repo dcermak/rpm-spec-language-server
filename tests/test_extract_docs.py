@@ -9,8 +9,18 @@ import rpm
 from rpm_spec_language_server.extract_docs import (
     create_autocompletion_documentation_from_spec_md,
     fetch_upstream_spec_md,
+    is_valid_spec_md,
     retrieve_spec_md,
 )
+
+#: What upstream's ``master`` serves at the old location of :file:`spec.md`
+#: since it got converted to the rpm-spec(5) man page
+_REDIRECT_STUB = """---
+layout: redirected
+sitemap: false
+redirect_to: ../man/rpm-spec.5
+---
+"""
 
 # trailing whitespace is intentional
 _NAME_DOC = """The Name tag contains the proper name of the package. Names must not
@@ -462,9 +472,7 @@ def test_spec_md_read_from_rpm_package(
 ) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
-    (spec_md_p := (tmp_path / "spec.md")).write_text(
-        fake_spec_md_text := "This is a dummy text"
-    )
+    (spec_md_p := (tmp_path / "spec.md")).write_text(fake_spec_md_text := _SPEC_MD)
 
     class MockTransactionSet:
         """Fake rpm.TransactionSet that simply fails to instantiate"""
@@ -486,6 +494,136 @@ def test_spec_md_read_from_rpm_package(
 
     # just check that it is not None, the contents will be fetched from github
     assert retrieve_spec_md() == fake_spec_md_text
+
+
+def test_is_valid_spec_md() -> None:
+    assert is_valid_spec_md(_SPEC_MD)
+    assert not is_valid_spec_md(_REDIRECT_STUB)
+    assert not is_valid_spec_md("")
+
+
+def test_invalid_spec_md_does_not_crash() -> None:
+    """An unexpected document must not raise, only the data from
+    specfile.constants are provided then.
+
+    """
+    for doc in (_REDIRECT_STUB, ""):
+        auto_complete_data = create_autocompletion_documentation_from_spec_md(doc)
+        assert "name" in auto_complete_data.tags
+        assert not auto_complete_data.tags["name"]
+        assert "%build" in auto_complete_data.scriptlets
+
+
+def test_invalid_cached_spec_md_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached redirect stub (from fetching upstream's master) is ignored and
+    replaced by a valid spec.md.
+
+    """
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    (rpm_spec_cache := (tmp_path / "rpm")).mkdir(parents=True, exist_ok=True)
+    (cached := (rpm_spec_cache / "spec.md")).write_text(_REDIRECT_STUB)
+
+    class MockTransactionSet:
+        def dbMatch(self, _tag, _pkg):
+            return []
+
+    monkeypatch.setattr(rpm, "TransactionSet", MockTransactionSet)
+    monkeypatch.setattr(
+        "rpm_spec_language_server.extract_docs.fetch_upstream_spec_md",
+        lambda: _SPEC_MD,
+    )
+
+    assert retrieve_spec_md() == _SPEC_MD
+    assert cached.read_text() == _SPEC_MD
+
+
+def test_invalid_spec_md_in_rpm_package_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    (spec_md_p := (tmp_path / "spec.md")).write_text(_REDIRECT_STUB)
+
+    @dataclass
+    class MockRpmFile:
+        name: str
+
+    class MockTransactionSet:
+        def dbMatch(self, tag, pkg):
+            return [(tag, pkg)]
+
+    monkeypatch.setattr(rpm, "TransactionSet", MockTransactionSet)
+    monkeypatch.setattr(rpm, "files", lambda _pkg: [MockRpmFile(str(spec_md_p))])
+    monkeypatch.setattr(
+        "rpm_spec_language_server.extract_docs.fetch_upstream_spec_md",
+        lambda: _SPEC_MD,
+    )
+
+    assert retrieve_spec_md() == _SPEC_MD
+
+
+def test_fetch_upstream_returns_none_on_redirect_stub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    class MockResponse:
+        text = _REDIRECT_STUB
+
+        def raise_for_status(self) -> None:
+            pass
+
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: MockResponse())
+    assert fetch_upstream_spec_md() is None
+
+
+def test_fetch_upstream_returns_none_on_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    class MockResponse:
+        text = _SPEC_MD
+
+        def raise_for_status(self) -> None:
+            raise requests.exceptions.HTTPError("404 Client Error: Not Found")
+
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: MockResponse())
+    assert fetch_upstream_spec_md() is None
+
+
+def test_fetch_upstream_returns_none_on_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    def failing_get(*_args, **_kwargs):
+        raise requests.exceptions.ConnectionError("Network is unreachable")
+
+    monkeypatch.setattr(requests, "get", failing_get)
+    assert fetch_upstream_spec_md() is None
+
+
+def test_nothing_cached_when_fetching_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+
+    class MockTransactionSet:
+        def dbMatch(self, _tag, _pkg):
+            return []
+
+    monkeypatch.setattr(rpm, "TransactionSet", MockTransactionSet)
+    monkeypatch.setattr(
+        "rpm_spec_language_server.extract_docs.fetch_upstream_spec_md",
+        lambda: None,
+    )
+
+    assert retrieve_spec_md() is None
+    assert not (tmp_path / "rpm" / "spec.md").exists()
 
 
 def test_tags_supplemented_via_specfile_constants() -> None:
