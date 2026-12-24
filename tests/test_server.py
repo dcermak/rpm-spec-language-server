@@ -458,6 +458,116 @@ def test_autocomplete_text_edit(
         assert items[label].filter_text == filter_text
 
 
+#: _HELLO_SPEC with lines containing escaped percent signs in %build
+_ESCAPED_PERCENT_LINES = [
+    "echo %%pre",
+    "echo %%{_bin",
+    "echo 100%%",
+    "echo %%%pre",
+    "echo %%%?_bin",
+]
+_ESCAPED_PERCENT_FIRST_LINE = 19
+_ESCAPED_PERCENT_SPEC = "\n".join(
+    (lines := _HELLO_SPEC.splitlines())[:_ESCAPED_PERCENT_FIRST_LINE]
+    + _ESCAPED_PERCENT_LINES
+    + lines[_ESCAPED_PERCENT_FIRST_LINE:]
+)
+
+
+def _complete_end_of_line(
+    client: LanguageServer, line: int, ctx: Optional[CompletionContext]
+) -> CompletionList:
+    open_spec_file(
+        client, (path := "/home/me/specs/hello_world.spec"), _ESCAPED_PERCENT_SPEC
+    )
+    sleep(_SLEEP_TIMEOUT)
+
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=Position(
+                line=line,
+                character=len(_ESCAPED_PERCENT_SPEC.splitlines()[line]),
+            ),
+            context=ctx,
+        ),
+    ).result()
+    assert isinstance(resp, CompletionList)
+    return resp
+
+
+@pytest.mark.parametrize(
+    "client_server,line,ctx",
+    [
+        # %%pre, %%{_bin => literal text, nothing to complete
+        (None, _ESCAPED_PERCENT_FIRST_LINE, None),
+        (None, _ESCAPED_PERCENT_FIRST_LINE + 1, None),
+        # 100%% where the second % triggered the completion
+        (
+            None,
+            _ESCAPED_PERCENT_FIRST_LINE + 2,
+            CompletionContext(
+                trigger_character="%",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+        ),
+        (
+            "Code",
+            _ESCAPED_PERCENT_FIRST_LINE + 2,
+            CompletionContext(
+                trigger_character="%",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+        ),
+    ],
+    indirect=["client_server"],
+)
+def test_autocomplete_after_escaped_percent(
+    client_server: CLIENT_SERVER_T, line: int, ctx: Optional[CompletionContext]
+) -> None:
+    client, _ = client_server
+    resp = _complete_end_of_line(client, line, ctx)
+    assert not resp.is_incomplete
+    assert not resp.items
+
+
+@pytest.mark.parametrize(
+    "client_server,line,expected_label,expected_new_text",
+    [
+        # %%%pre => a literal % followed by the macro %pre
+        (None, _ESCAPED_PERCENT_FIRST_LINE + 3, "%prep", "%prep"),
+        # %%%?_bin => a literal % followed by %?_bin
+        (None, _ESCAPED_PERCENT_FIRST_LINE + 4, "%_bindir", "%?_bindir"),
+    ],
+    indirect=["client_server"],
+)
+def test_autocomplete_macro_after_escaped_percent(
+    client_server: CLIENT_SERVER_T,
+    line: int,
+    expected_label: str,
+    expected_new_text: str,
+) -> None:
+    client, _ = client_server
+    resp = _complete_end_of_line(client, line, None)
+
+    text = _ESCAPED_PERCENT_SPEC.splitlines()[line]
+    # only the last % starts the macro, the escaped %% stays untouched
+    expected_range = Range(
+        start=Position(line, text.index("%%%") + 2),
+        end=Position(line, len(text)),
+    )
+    assert resp.items
+    for item in resp.items:
+        assert isinstance(item.text_edit, TextEdit)
+        assert item.text_edit.range == expected_range
+
+    items = {item.label: item for item in resp.items}
+    assert expected_label in items
+    assert isinstance((text_edit := items[expected_label].text_edit), TextEdit)
+    assert text_edit.new_text == expected_new_text
+
+
 @pytest.mark.parametrize(
     "client_server, is_vscode",
     [("Code", True), ("emacs", False)],
