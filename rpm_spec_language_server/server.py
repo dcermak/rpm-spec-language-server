@@ -64,8 +64,12 @@ from rpm_spec_language_server.util import (
 
 #: Matches the macro or tag name that is being typed at the end of a line
 #: (i.e. the text before the cursor). A macro may be prefixed with ``%``,
-#: ``%{``, ``%{?``, ``%{!?``, etc. An escaped ``%%`` does not start a macro.
-_COMPLETION_TOKEN_RE = re.compile(r"(?:(?<!%)(?P<prefix>%\{?[?!]*))?(?P<word>\w*)$")
+#: ``%{``, ``%{?``, ``%{!?``, etc. The whole run of ``%`` in front of the
+#: name is captured, as ``%%`` is an escaped (literal) percent sign: only an
+#: odd number of them starts a macro.
+_COMPLETION_TOKEN_RE = re.compile(
+    r"(?P<percents>%*)(?:(?<=%)(?P<brace>\{?[?!]*))?(?P<word>\w*)$"
+)
 
 #: A completion candidate: the bare name (macros without the leading ``%``)
 #: and its optional documentation
@@ -148,19 +152,26 @@ class RpmSpecLanguageServer(LanguageServer):
 
     def completion_token_at(
         self, text_document: TextDocumentIdentifier, position: Position
-    ) -> CompletionToken:
+    ) -> Optional[CompletionToken]:
         """Find the (partial) macro or tag name directly in front of
         ``position`` in the document. If the document cannot be read, an empty
         token at ``position`` is returned.
+
+        ``None`` is returned if the name follows an escaped ``%%``, i.e. it is
+        literal text and there is nothing to complete.
 
         """
         empty = CompletionToken(
             prefix="", word="", range=Range(start=position, end=position)
         )
         try:
+            # If the document is not open in the workspace (e.g. it is only
+            # known from a cache or the spec lives in a container), pygls
+            # silently falls back to reading the URI's path from disk, which
+            # can fail.
             document = self.workspace.get_text_document(text_document.uri)
             lines = document.lines
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return empty
 
         if position.line >= len(lines):
@@ -175,9 +186,16 @@ class RpmSpecLanguageServer(LanguageServer):
         if not (match := _COMPLETION_TOKEN_RE.search(line[: cursor.character])):
             return empty
 
-        start = cursor.character - len(match.group(0))
+        percents = len(match.group("percents"))
+        if percents and percents % 2 == 0:
+            # %%, %%%%, ... are literal percent signs, not a macro
+            return None
+
+        # leading %% pairs are escaped percent signs and not part of the token
+        prefix = "%" + (match.group("brace") or "") if percents else ""
+        start = cursor.character - len(prefix) - len(match.group("word"))
         return CompletionToken(
-            prefix=match.group("prefix") or "",
+            prefix=prefix,
             word=match.group("word"),
             range=codec.range_to_client_units(
                 lines,
@@ -464,6 +482,9 @@ def create_rpm_lang_server(
         # once the prefix changes.
         token = server.completion_token_at(params.text_document, params.position)
         LOGGER.debug("Completing token %s", token)
+        if token is None:
+            LOGGER.debug("Not completing after an escaped %%")
+            return CompletionList(is_incomplete=False, items=[])
 
         # we are *not* in the preamble or a %package foobar section
         # only complete macros
