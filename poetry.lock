@@ -1957,14 +1957,14 @@ files = [
 
 [[package]]
 name = "specfile"
-version = "0.41.0"
+version = "0.42.1"
 description = "A library for parsing and manipulating RPM spec files."
 optional = false
 python-versions = ">=3.6"
 groups = ["main"]
 files = [
-    {file = "specfile-0.41.0-py3-none-any.whl", hash = "sha256:23afb37ba756f5ac72c12acc3ad0ad6b583b83c2fa1b452a6bf4b4d5298c9af9"},
-    {file = "specfile-0.41.0.tar.gz", hash = "sha256:21473321d464bc3e9009b5a3d15f3552cfed99c1c23475a0e43990ed8ba61320"},
+    {file = "specfile-0.42.1-py3-none-any.whl", hash = "sha256:52283a4a36825027413baeb44553b9d170e3e648b53a0d2d3ebf246989a1bcb5"},
+    {file = "specfile-0.42.1.tar.gz", hash = "sha256:2a56c9bf3b8055f1e02b19b97566c59a68760a9c0732d1c1bb254068e20e137e"},
 ]
 
 [package.dependencies]
