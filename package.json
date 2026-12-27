@@ -43,6 +43,6 @@
     "typescript": "^6.0"
   },
   "dependencies": {
-    "vscode-languageclient": "^10"
+    "vscode-languageclient": "^12"
   }
 }
