@@ -2,10 +2,13 @@ FROM registry.fedoraproject.org/fedora:latest AS macros-installer
 
 RUN set -euo pipefail; \
     # for xargs + poetry + pip
-    dnf -y install findutils poetry python3-pip; \
+    # compiler and headers for dependencies without wheels for the (possibly
+    # brand-new) Fedora Python, e.g. cffi, librt
+    dnf -y install findutils poetry python3-pip gcc python3-devel libffi-devel; \
     # install all packages providing a rpm macro, but filter out all packages with conflicts
+    # versioned postgresql & rocm packages (e.g. postgresql17-*, rocm-rpm-macros7.2) conflict with the unversioned ones
     # build-constraints has file level conflicts with redhat-rpm-config
-    dnf rq --whatprovides 'rpm_macro(*)' --qf "%{name}\n" | uniq | sed -e '/postgresql16/d' -e '/postgresql17/d' -e '/release-common/d' -e '/build-constraints/d' | xargs dnf -y install; \
+    dnf rq --whatprovides 'rpm_macro(*)' --qf "%{name}\n" | uniq | sed -e '/postgresql[0-9]/d' -e '/rocm.*[0-9]\.[0-9]/d' -e '/release-common/d' -e '/build-constraints/d' | xargs dnf -y install; \
     # install the previously filtered out packages
     dnf -y install fedora-release-common;
 
