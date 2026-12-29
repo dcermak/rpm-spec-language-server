@@ -492,6 +492,17 @@ def create_rpm_lang_server(
             LOGGER.debug("Not completing after an escaped %%")
             return CompletionList(is_incomplete=False, items=[])
 
+        # A name after a % can only be a macro, no matter which section we are
+        # in or which character triggered the completion: the first letters of
+        # tags are trigger characters too, so typing %B is reported as
+        # triggered by B.
+        if token.prefix:
+            LOGGER.debug("Sending macro completions for prefix %s", token.prefix)
+            items, filtered = server.macro_completions(
+                with_percent=trigger_char != "%", token=token
+            )
+            return CompletionList(is_incomplete=filtered, items=items)
+
         # we are *not* in the preamble or a %package foobar section
         # only complete macros
         if not (
@@ -520,12 +531,10 @@ def create_rpm_lang_server(
                 "Sending completions for %package/preamble without a trigger_character"
             )
             items, filtered = server.macro_completions(with_percent=True, token=token)
-            # tags cannot follow a %
-            if not token.prefix:
-                tags, tags_filtered = server.tag_completions(token)
-                items = tags + items
-                filtered = filtered or tags_filtered
-            return CompletionList(is_incomplete=filtered, items=items)
+            tags, tags_filtered = server.tag_completions(token)
+            return CompletionList(
+                is_incomplete=filtered or tags_filtered, items=tags + items
+            )
 
         if trigger_char == "%":
             LOGGER.debug("Sending completions for %package/premable triggered by %")

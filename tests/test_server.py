@@ -568,6 +568,64 @@ def test_autocomplete_macro_after_escaped_percent(
     assert text_edit.new_text == expected_new_text
 
 
+@pytest.mark.parametrize("client_server", [None, "Code"], indirect=True)
+@pytest.mark.parametrize("section_line", [1, _ESCAPED_PERCENT_FIRST_LINE])
+@pytest.mark.parametrize(
+    "text,typed,prefix",
+    [("%B", "%B", "%"), ("%{B}", "%{B", "%{"), ("%{?B}", "%{?B", "%{?")],
+)
+def test_autocomplete_macro_triggered_by_tag_letter(
+    client_server: CLIENT_SERVER_T,
+    section_line: int,
+    text: str,
+    typed: str,
+    prefix: str,
+) -> None:
+    """The first letters of tags are trigger characters, but after a % only
+    macros must be offered and the % must not be dropped.
+
+    """
+    client, server = client_server
+    # valid both in the preamble and in %build, even if the macro is empty
+    leading = "URL: x"
+    spec_lines = _HELLO_SPEC.splitlines()
+    spec_lines.insert(section_line, leading + text)
+    open_spec_file(
+        client, (path := "/home/me/specs/hello_world.spec"), "\n".join(spec_lines)
+    )
+    sleep(_SLEEP_TIMEOUT)
+
+    end = len(leading + typed)
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=Position(line=section_line, character=end),
+            context=CompletionContext(
+                trigger_character="B",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+        ),
+    ).result()
+
+    assert isinstance(resp, CompletionList)
+    assert resp.is_incomplete
+
+    new_texts = set()
+    for item in resp.items:
+        assert isinstance(item.text_edit, TextEdit)
+        assert item.text_edit.range == Range(
+            start=Position(section_line, len(leading)),
+            end=Position(section_line, end),
+        )
+        assert item.text_edit.new_text.startswith(prefix)
+        new_texts.add(item.text_edit.new_text)
+
+    assert f"{prefix}build" in new_texts
+    tags = cast(RpmSpecLanguageServer, server).auto_complete_data.tags
+    assert not {item.label for item in resp.items} & set(tags)
+
+
 @pytest.mark.parametrize(
     "client_server, is_vscode",
     [("Code", True), ("emacs", False)],
