@@ -11,7 +11,7 @@
     "Other"
   ],
   "engines": {
-    "vscode": ">=1.75.0"
+    "vscode": "^1.91.0"
   },
   "activationEvents": [
     "onLanguage:rpmspec"
@@ -37,12 +37,12 @@
     "package": "vsce package"
   },
   "devDependencies": {
-    "@types/node": "^25.2",
-    "@types/vscode": ">=1.75",
+    "@types/node": "^26.6",
+    "@types/vscode": "~1.91.0",
     "@vscode/vsce": "^3",
-    "typescript": "^5.9"
+    "typescript": "^7.0"
   },
   "dependencies": {
-    "vscode-languageclient": "^9"
+    "vscode-languageclient": "^12"
   }
 }

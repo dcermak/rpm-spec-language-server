@@ -40,25 +40,70 @@ class AutoCompleteDoc:
     scriptlets: dict[str, str]
 
 
+#: Headings in :file:`spec.md` that :py:func:`split_document` relies on
+_PREAMBLE_HEADING = "### Preamble tags"
+_DEPENDENCIES_HEADING = "### Dependencies"
+_SUBSECTIONS_HEADING = "### Sub-sections"
+_BUILD_SCRIPTLETS_HEADING = "## Build scriptlets"
+
+_REQUIRED_HEADINGS = (
+    _PREAMBLE_HEADING,
+    _DEPENDENCIES_HEADING,
+    _SUBSECTIONS_HEADING,
+    _BUILD_SCRIPTLETS_HEADING,
+)
+
+#: Upstream moved the spec documentation from :file:`docs/manual/spec.md` to
+#: the scdoc man page :file:`docs/man/rpm-spec.5.scd` after the 6.0.x series
+#: and :file:`spec.md` on ``master`` is now only a redirect stub. Hence fetch
+#: it from the last release that still ships the full markdown document.
+UPSTREAM_SPEC_MD_URL = (
+    "https://raw.githubusercontent.com/rpm-software-management/rpm/"
+    "rpm-6.0.1-release/docs/manual/spec.md"
+)
+
+
 def get_index_of_line(document: list[str], line_start: str) -> int:
-    """Returns the index of the first line starting with ``line_start``."""
-    return [
-        (ind, line) for ind, line in enumerate(document) if line.startswith(line_start)
-    ][0][0]
+    """Returns the index of the first line starting with ``line_start``.
+
+    Raises a :py:class:`ValueError` if no such line exists.
+
+    """
+    for ind, line in enumerate(document):
+        if line.startswith(line_start):
+            return ind
+    raise ValueError(f"No line starting with '{line_start}' found")
 
 
-def split_document(document: list[str]) -> _SpecDocument:
+def is_valid_spec_md(spec_md: str) -> bool:
+    """Check whether ``spec_md`` looks like the upstream :file:`spec.md`, i.e.
+    whether it contains all the headings that are required for
+    :py:func:`split_document`.
+
+    """
+    lines = spec_md.splitlines()
+    return all(
+        any(line.startswith(heading) for line in lines)
+        for heading in _REQUIRED_HEADINGS
+    )
+
+
+def split_document(document: list[str]) -> Optional[_SpecDocument]:
     """Split the upstream spec file documentation into the preamble,
     dependencies and Build Scriptlets section.
 
+    If the document does not have the expected structure, then `None` is
+    returned.
+
     """
 
-    preamble_start = get_index_of_line(document, "### Preamble tags")
-
-    dependencies_start = get_index_of_line(document, "### Dependencies")
-    subsections_start = get_index_of_line(document, "### Sub-sections")
-
-    scriptlets_start = get_index_of_line(document, "## Build scriptlets")
+    try:
+        preamble_start = get_index_of_line(document, _PREAMBLE_HEADING)
+        dependencies_start = get_index_of_line(document, _DEPENDENCIES_HEADING)
+        subsections_start = get_index_of_line(document, _SUBSECTIONS_HEADING)
+        scriptlets_start = get_index_of_line(document, _BUILD_SCRIPTLETS_HEADING)
+    except ValueError:
+        return None
 
     preamble = document[preamble_start:dependencies_start]
     dependencies = document[dependencies_start:subsections_start]
@@ -145,7 +190,8 @@ def create_autocompletion_documentation_from_spec_md(spec_md: str) -> AutoComple
     their corresponding documentation.
 
     """
-    spec = split_document(spec_md.splitlines())
+    if (spec := split_document(spec_md.splitlines())) is None:
+        spec = _SpecDocument(preamble=[], dependencies=[], build_scriptlets=[])
 
     preamble_keywords = get_preamble_or_dependencies_keywords(spec.preamble)
     dependencies_keywords = get_preamble_or_dependencies_keywords(spec.dependencies)
@@ -193,14 +239,12 @@ def fetch_upstream_spec_md() -> Optional[str]:
     import requests
 
     try:
-        resp = requests.get(
-            "https://raw.githubusercontent.com/rpm-software-management/rpm/master/docs/manual/spec.md"
-        )
-        return resp.text
+        resp = requests.get(UPSTREAM_SPEC_MD_URL, timeout=30)
+        resp.raise_for_status()
     except requests.exceptions.RequestException:
-        pass
+        return None
 
-    return None
+    return resp.text if is_valid_spec_md(resp.text) else None
 
 
 def retrieve_spec_md() -> Optional[str]:
@@ -210,20 +254,25 @@ def retrieve_spec_md() -> Optional[str]:
     If the :file:`spec.md` was fetched from the upstream git repository, then it
     is saved in :file:`XDG_CACHE_HOME/rpm/spec.md`.
 
+    Files that do not look like the upstream :file:`spec.md` (see
+    :py:func:`is_valid_spec_md`) are skipped, an invalid cached copy is
+    replaced.
+
     """
     cache_dir = Path(os.getenv("XDG_CACHE_HOME", os.path.expanduser("~/.cache")))
     path = (rpm_cache_dir := (cache_dir / "rpm")) / "spec.md"
 
     if path.exists():
-        with open(path) as spec_md_f:
-            return spec_md_f.read(-1)
+        if is_valid_spec_md(cached := path.read_text()):
+            return cached
 
     ts = rpm.TransactionSet()
     for pkg in ts.dbMatch("name", "rpm"):
         for f in rpm.files(pkg):
             if (spec_md_location := f.name).endswith("spec.md"):
                 if (spec_md := Path(spec_md_location)).exists():
-                    return spec_md.read_text()
+                    if is_valid_spec_md(contents := spec_md.read_text()):
+                        return contents
 
     if not (spec_md_contents := fetch_upstream_spec_md()):
         return None
