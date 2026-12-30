@@ -40,7 +40,7 @@
     "@types/node": "^26.6",
     "@types/vscode": "~1.91.0",
     "@vscode/vsce": "^4",
-    "typescript": "^7.0"
+    "typescript": "^7.1"
   },
   "dependencies": {
     "vscode-languageclient": "^12"
