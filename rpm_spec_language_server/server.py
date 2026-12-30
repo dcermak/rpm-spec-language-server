@@ -94,6 +94,32 @@ class CompletionToken:
     #: the cursor
     range: Range
 
+    #: text to append to a completed name: the missing ``}`` of an unclosed
+    #: ``%{`` or an empty string
+    suffix: str = ""
+
+
+def _is_brace_unclosed(text_after_cursor: str) -> bool:
+    """Check whether a ``%{`` in front of the cursor still needs its ``}``,
+    given the rest of the line.
+
+    If the cursor is inside of a name (``%{_bin|dir``), then a brace must not
+    be inserted, as it would split the name.
+
+    """
+    if re.match(r"\w", text_after_cursor):
+        return False
+
+    depth = 0
+    for char in text_after_cursor:
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            if depth == 0:
+                return False
+            depth -= 1
+    return True
+
 
 def _filter_by_prefix(
     candidates: Sequence[_Candidate], word: str, case_sensitive: bool = False
@@ -183,8 +209,8 @@ class RpmSpecLanguageServer(LanguageServer):
             lines, Position(line=position.line, character=position.character)
         )
         line = lines[cursor.line].rstrip("\r\n")
-        if not (match := _COMPLETION_TOKEN_RE.search(line[: cursor.character])):
-            return empty
+        match = _COMPLETION_TOKEN_RE.search(line[: cursor.character])
+        assert match, "all parts of the regex are optional, it always matches"
 
         percents = len(match.group("percents"))
         if percents and percents % 2 == 0:
@@ -204,26 +230,41 @@ class RpmSpecLanguageServer(LanguageServer):
                     end=Position(line=cursor.line, character=cursor.character),
                 ),
             ),
+            suffix=(
+                "}"
+                if "{" in prefix and _is_brace_unclosed(line[cursor.character :])
+                else ""
+            ),
         )
 
-    def _macro_candidates(self) -> list[_Candidate]:
-        candidates: list[_Candidate] = [
-            (key[1:], value)
-            for key, value in self.auto_complete_data.scriptlets.items()
-        ]
-        candidates.extend((keyword[1:], None) for keyword in self._CONDITION_KEYWORDS)
+    def _macro_candidates(self, only_macros: bool = False) -> list[_Candidate]:
+        """Return all macros and, unless ``only_macros`` is set, also the
+        sections, scriptlets and conditionals, which start with a ``%`` too.
+
+        """
+        candidates: list[_Candidate] = []
+        if not only_macros:
+            candidates.extend(
+                (key[1:], value)
+                for key, value in self.auto_complete_data.scriptlets.items()
+            )
+            candidates.extend(
+                (keyword[1:], None) for keyword in self._CONDITION_KEYWORDS
+            )
         candidates.extend((macro.name, None) for macro in self.macros)
         return candidates
 
     def macro_completions(
-        self, with_percent: bool, token: Optional[CompletionToken] = None
+        self, with_percent: bool, token: CompletionToken
     ) -> tuple[list[CompletionItem], bool]:
         """Create completion items for macros, scriptlets and conditionals.
 
-        If ``token`` is given, then only items starting with the already typed
-        word are returned and each item gets a ``textEdit`` that replaces the
-        whole token (including the ``%``). The second element of the returned
-        tuple indicates whether items have been dropped by this filtering.
+        Only items starting with the typed part of ``token`` are returned
+        (macro names are case-sensitive), each with a ``textEdit`` replacing
+        the whole token (including the ``%``). After ``%{``, ``%?``, etc. only
+        macros are returned, as sections and conditionals can only follow a
+        plain ``%``. The second element of the returned tuple indicates whether
+        items have been dropped by this filtering.
 
         """
         # vscode does weird things with completions and sometimes needs the % to
@@ -236,18 +277,18 @@ class RpmSpecLanguageServer(LanguageServer):
             with_percent = True
 
         candidates, filtered = _filter_by_prefix(
-            self._macro_candidates(), token.word if token else ""
+            self._macro_candidates(only_macros=token.prefix not in ("", "%")),
+            token.word,
+            case_sensitive=True,
         )
 
         def make_item(name: str, documentation: Optional[str]) -> CompletionItem:
             label = f"%{name}" if with_percent else name
-            if token is None:
-                return CompletionItem(label=label, documentation=documentation)
-
             # the filter text has to match the text in the edit's range, which
             # may or may not include the % (or %{ etc.)
             if token.prefix:
-                filter_text = new_text = f"{token.prefix}{name}"
+                filter_text = f"{token.prefix}{name}"
+                new_text = f"{filter_text}{token.suffix}"
             else:
                 filter_text, new_text = name, f"%{name}"
             return CompletionItem(
@@ -258,11 +299,6 @@ class RpmSpecLanguageServer(LanguageServer):
             )
 
         return [make_item(name, doc) for name, doc in candidates], filtered
-
-    def macro_and_scriptlet_completions(
-        self, with_percent: bool
-    ) -> list[CompletionItem]:
-        return self.macro_completions(with_percent)[0]
 
     def tag_completions(
         self, token: CompletionToken, trigger_char: Optional[str] = None
@@ -498,10 +534,13 @@ def create_rpm_lang_server(
         # triggered by B.
         if token.prefix:
             LOGGER.debug("Sending macro completions for prefix %s", token.prefix)
-            items, filtered = server.macro_completions(
+            items, _ = server.macro_completions(
                 with_percent=trigger_char != "%", token=token
             )
-            return CompletionList(is_incomplete=filtered, items=items)
+            # Always incomplete: clients usually ignore the case when they
+            # filter a complete list themselves and would offer %make_build
+            # for %MA.
+            return CompletionList(is_incomplete=True, items=items)
 
         # we are *not* in the preamble or a %package foobar section
         # only complete macros

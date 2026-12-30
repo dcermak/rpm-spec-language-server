@@ -33,7 +33,8 @@ from lsprotocol.types import (
     VersionedTextDocumentIdentifier,
 )
 from pygls.lsp.server import LanguageServer
-from rpm_spec_language_server.server import RpmSpecLanguageServer
+from rpm_spec_language_server.server import CompletionToken, RpmSpecLanguageServer
+from specfile.macros import Macro, MacroLevel
 
 from .conftest import CLIENT_SERVER_T
 
@@ -382,7 +383,7 @@ def test_autocomplete(
             {"%prep": ("%prep", "%prep")},
             True,
         ),
-        # %{_bin| in %install => the braces are kept
+        # %{_bin|dir} in %install => the braces are kept
         (
             None,
             Position(line=21, character=27),
@@ -411,7 +412,7 @@ def test_autocomplete(
             ),
             Range(start=Position(11, 0), end=Position(11, 1)),
             {"prep": ("%prep", "%prep")},
-            False,
+            True,
         ),
     ],
     indirect=["client_server"],
@@ -585,7 +586,11 @@ def test_autocomplete_macro_triggered_by_tag_letter(
     macros must be offered and the % must not be dropped.
 
     """
-    client, server = client_server
+    client, _server = client_server
+    server = cast(RpmSpecLanguageServer, _server)
+    server.macros.extend(
+        Macro(name, "", "", MacroLevel.GLOBAL, True) for name in ("Bar_x", "bar_x")
+    )
     # valid both in the preamble and in %build, even if the macro is empty
     leading = "URL: x"
     spec_lines = _HELLO_SPEC.splitlines()
@@ -621,9 +626,122 @@ def test_autocomplete_macro_triggered_by_tag_letter(
         assert item.text_edit.new_text.startswith(prefix)
         new_texts.add(item.text_edit.new_text)
 
-    assert f"{prefix}build" in new_texts
-    tags = cast(RpmSpecLanguageServer, server).auto_complete_data.tags
-    assert not {item.label for item in resp.items} & set(tags)
+    assert f"{prefix}Bar_x" in new_texts
+    # macro names are case-sensitive
+    assert all(text.startswith(f"{prefix}B") for text in new_texts)
+    assert not {item.label for item in resp.items} & set(server.auto_complete_data.tags)
+
+
+def _complete_line_in_build(
+    client: LanguageServer, line: str, character: int
+) -> CompletionList:
+    """Request completions in ``line`` inserted into %build"""
+    line_no = _ESCAPED_PERCENT_FIRST_LINE
+    spec_lines = _HELLO_SPEC.splitlines()
+    open_spec_file(
+        client, (path := "/home/me/specs/hello_world.spec"), "\n".join(spec_lines)
+    )
+    # the line under test can be an unfinished macro, which rpm cannot parse:
+    # like in an editor, it only appears after the valid spec has been opened
+    spec_lines.insert(line_no, line)
+    client.protocol.notify(
+        TEXT_DOCUMENT_DID_CHANGE,
+        DidChangeTextDocumentParams(
+            text_document=VersionedTextDocumentIdentifier(
+                version=1, uri=f"file://{path}"
+            ),
+            content_changes=[
+                TextDocumentContentChangeWholeDocument(text="\n".join(spec_lines))
+            ],
+        ),
+    )
+    sleep(_SLEEP_TIMEOUT)
+
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=Position(line=line_no, character=character),
+        ),
+    ).result()
+    assert isinstance(resp, CompletionList)
+    return resp
+
+
+@pytest.mark.parametrize(
+    "prefix,sections_offered",
+    [("%", True), ("%?", False), ("%!?", False), ("%{", False), ("%{?", False)],
+)
+def test_autocomplete_sections_only_after_plain_percent(
+    client_server: CLIENT_SERVER_T, prefix: str, sections_offered: bool
+) -> None:
+    client, _ = client_server
+    resp = _complete_line_in_build(client, f"echo {prefix}", len(f"echo {prefix}"))
+
+    labels = {item.label for item in resp.items}
+    assert "%_bindir" in labels
+    for name in ("%build", "%prep", "%if", "%endif"):
+        assert (name in labels) == sections_offered
+
+
+def test_autocomplete_macros_case_sensitive(client_server: CLIENT_SERVER_T) -> None:
+    client, _ = client_server
+    assert _complete_line_in_build(client, "%_bin", 5).items
+
+    resp = _complete_line_in_build(client, "%_BIN", 5)
+    assert not resp.items
+    # the client has to ask again once the user corrects the case
+    assert resp.is_incomplete
+
+
+@pytest.mark.parametrize(
+    "before,after,new_text",
+    [
+        # unclosed => closed by the completion
+        ("%{_bin", "", "%{_bindir}"),
+        ("%{?_bin", "/foo", "%{?_bindir}"),
+        ("%{_bin", "/%{name}", "%{_bindir}"),
+        # already closed, e.g. by the editor
+        ("%{_bin", "}", "%{_bindir"),
+        ("%{?_bin", ":%{name}}", "%{?_bindir"),
+        # inside of a name, a brace would split it
+        ("%{_bin", "dir", "%{_bindir"),
+        # nothing to close
+        ("%_bin", "", "%_bindir"),
+        ("%?_bin", "", "%?_bindir"),
+    ],
+)
+def test_autocomplete_closes_brace(
+    client_server: CLIENT_SERVER_T, before: str, after: str, new_text: str
+) -> None:
+    client, _ = client_server
+    resp = _complete_line_in_build(client, before + after, len(before))
+
+    items = {item.label: item for item in resp.items}
+    assert isinstance((text_edit := items["%_bindir"].text_edit), TextEdit)
+    assert text_edit.new_text == new_text
+
+
+@pytest.mark.parametrize(
+    "path,position",
+    [
+        # not open in the client and not readable from disk
+        ("/nonexistent/not_open.spec", Position(line=0, character=2)),
+        # behind the end of the document
+        ("/home/me/specs/hello_world.spec", Position(line=1000, character=2)),
+    ],
+)
+def test_completion_token_document_out_of_sync(
+    client_server: CLIENT_SERVER_T, path: str, position: Position
+) -> None:
+    client, _server = client_server
+    server = cast(RpmSpecLanguageServer, _server)
+    open_spec_file(client, "/home/me/specs/hello_world.spec", _HELLO_SPEC)
+    sleep(_SLEEP_TIMEOUT)
+
+    assert server.completion_token_at(
+        TextDocumentIdentifier(uri=f"file://{path}"), position
+    ) == CompletionToken(prefix="", word="", range=Range(start=position, end=position))
 
 
 @pytest.mark.parametrize(
