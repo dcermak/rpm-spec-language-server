@@ -1868,14 +1868,14 @@ files = [
 
 [[package]]
 name = "rpm"
-version = "0.4.0"
+version = "0.5.0"
 description = "Shim RPM module for use in virtualenvs."
 optional = false
 python-versions = ">=3.6"
 groups = ["main"]
 files = [
-    {file = "rpm-0.4.0-py3-none-any.whl", hash = "sha256:0ef697cb5fb73bf9300a13d423529d7ec215239bf95c5ecb145e6610645f6067"},
-    {file = "rpm-0.4.0.tar.gz", hash = "sha256:79adbefa82318e2625d6e4fa16666cf88543498a1f2c10dc3879165d1dc3ecee"},
+    {file = "rpm-0.5.0-py3-none-any.whl", hash = "sha256:cd59bce89060c914d1eacac0ebf194a99ba5c14d16cfa3bed35b59b84da0e368"},
+    {file = "rpm-0.5.0.tar.gz", hash = "sha256:4a7ab1067e67f3eeed35472ec05ebfb60275401767859e44386463083ab19b1a"},
 ]
 
 [package.extras]
