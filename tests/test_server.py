@@ -29,10 +29,12 @@ from lsprotocol.types import (
     TextDocumentContentChangeWholeDocument,
     TextDocumentIdentifier,
     TextDocumentItem,
+    TextEdit,
     VersionedTextDocumentIdentifier,
 )
 from pygls.lsp.server import LanguageServer
-from rpm_spec_language_server.server import RpmSpecLanguageServer
+from rpm_spec_language_server.server import CompletionToken, RpmSpecLanguageServer
+from specfile.macros import Macro, MacroLevel
 
 from .conftest import CLIENT_SERVER_T
 
@@ -360,9 +362,386 @@ def test_autocomplete(
         ),
     ).result()
 
-    assert isinstance(resp, CompletionList) and not resp.is_incomplete
+    assert isinstance(resp, CompletionList)
+    # completions triggered by a tag's first letter are filtered by it
+    assert resp.is_incomplete == (
+        ctx is not None and ctx.trigger_character not in (None, "%")
+    )
 
     checker(resp)
+
+
+@pytest.mark.parametrize(
+    "client_server,position,ctx,expected_range,expected_items,is_incomplete",
+    [
+        # %pr| in %prep => everything starting with %pr, replacing %pr
+        (
+            None,
+            Position(line=11, character=3),
+            None,
+            Range(start=Position(11, 0), end=Position(11, 3)),
+            {"%prep": ("%prep", "%prep")},
+            True,
+        ),
+        # %{_bin|dir} in %install => the braces are kept
+        (
+            None,
+            Position(line=21, character=27),
+            None,
+            Range(start=Position(21, 21), end=Position(21, 27)),
+            {"%_bindir": ("%{_bindir", "%{_bindir")},
+            True,
+        ),
+        # Na| in the preamble => tags are matched ignoring case and macros
+        # get their % inserted
+        (
+            None,
+            Position(line=0, character=2),
+            None,
+            Range(start=Position(0, 0), end=Position(0, 2)),
+            {"Name": ("Name", "Name")},
+            True,
+        ),
+        # vscode gets labels without % but the % is still replaced
+        (
+            "Code",
+            Position(line=11, character=1),
+            CompletionContext(
+                trigger_character="%",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+            Range(start=Position(11, 0), end=Position(11, 1)),
+            {"prep": ("%prep", "%prep")},
+            True,
+        ),
+    ],
+    indirect=["client_server"],
+)
+def test_autocomplete_text_edit(
+    client_server: CLIENT_SERVER_T,
+    position: Position,
+    ctx: Optional[CompletionContext],
+    expected_range: Range,
+    expected_items: dict[str, tuple[str, str]],
+    is_incomplete: bool,
+) -> None:
+    client, _ = client_server
+    open_spec_file(client, (path := "/home/me/specs/hello_world.spec"), _HELLO_SPEC)
+    sleep(_SLEEP_TIMEOUT)
+
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=position,
+            context=ctx,
+        ),
+    ).result()
+
+    assert isinstance(resp, CompletionList)
+    assert resp.is_incomplete == is_incomplete
+    assert resp.items
+
+    line = _HELLO_SPEC.splitlines()[position.line]
+    typed = line[expected_range.start.character : expected_range.end.character]
+    for item in resp.items:
+        assert isinstance(item.text_edit, TextEdit)
+        assert item.text_edit.range == expected_range
+        # clients filter the text in the edit's range against the filter text
+        assert item.filter_text is not None
+        assert item.filter_text.casefold().startswith(typed.casefold())
+
+    items = {item.label: item for item in resp.items}
+    for label, (new_text, filter_text) in expected_items.items():
+        assert label in items
+        assert isinstance((text_edit := items[label].text_edit), TextEdit)
+        assert text_edit.new_text == new_text
+        assert items[label].filter_text == filter_text
+
+
+#: _HELLO_SPEC with lines containing escaped percent signs in %build
+_ESCAPED_PERCENT_LINES = [
+    "echo %%pre",
+    "echo %%{_bin",
+    "echo 100%%",
+    "echo %%%pre",
+    "echo %%%?_bin",
+]
+_ESCAPED_PERCENT_FIRST_LINE = 19
+_ESCAPED_PERCENT_SPEC = "\n".join(
+    (lines := _HELLO_SPEC.splitlines())[:_ESCAPED_PERCENT_FIRST_LINE]
+    + _ESCAPED_PERCENT_LINES
+    + lines[_ESCAPED_PERCENT_FIRST_LINE:]
+)
+
+
+def _complete_end_of_line(
+    client: LanguageServer, line: int, ctx: Optional[CompletionContext]
+) -> CompletionList:
+    open_spec_file(
+        client, (path := "/home/me/specs/hello_world.spec"), _ESCAPED_PERCENT_SPEC
+    )
+    sleep(_SLEEP_TIMEOUT)
+
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=Position(
+                line=line,
+                character=len(_ESCAPED_PERCENT_SPEC.splitlines()[line]),
+            ),
+            context=ctx,
+        ),
+    ).result()
+    assert isinstance(resp, CompletionList)
+    return resp
+
+
+@pytest.mark.parametrize(
+    "client_server,line,ctx",
+    [
+        # %%pre, %%{_bin => literal text, nothing to complete
+        (None, _ESCAPED_PERCENT_FIRST_LINE, None),
+        (None, _ESCAPED_PERCENT_FIRST_LINE + 1, None),
+        # 100%% where the second % triggered the completion
+        (
+            None,
+            _ESCAPED_PERCENT_FIRST_LINE + 2,
+            CompletionContext(
+                trigger_character="%",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+        ),
+        (
+            "Code",
+            _ESCAPED_PERCENT_FIRST_LINE + 2,
+            CompletionContext(
+                trigger_character="%",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+        ),
+    ],
+    indirect=["client_server"],
+)
+def test_autocomplete_after_escaped_percent(
+    client_server: CLIENT_SERVER_T, line: int, ctx: Optional[CompletionContext]
+) -> None:
+    client, _ = client_server
+    resp = _complete_end_of_line(client, line, ctx)
+    assert not resp.is_incomplete
+    assert not resp.items
+
+
+@pytest.mark.parametrize(
+    "client_server,line,expected_label,expected_new_text",
+    [
+        # %%%pre => a literal % followed by the macro %pre
+        (None, _ESCAPED_PERCENT_FIRST_LINE + 3, "%prep", "%prep"),
+        # %%%?_bin => a literal % followed by %?_bin
+        (None, _ESCAPED_PERCENT_FIRST_LINE + 4, "%_bindir", "%?_bindir"),
+    ],
+    indirect=["client_server"],
+)
+def test_autocomplete_macro_after_escaped_percent(
+    client_server: CLIENT_SERVER_T,
+    line: int,
+    expected_label: str,
+    expected_new_text: str,
+) -> None:
+    client, _ = client_server
+    resp = _complete_end_of_line(client, line, None)
+
+    text = _ESCAPED_PERCENT_SPEC.splitlines()[line]
+    # only the last % starts the macro, the escaped %% stays untouched
+    expected_range = Range(
+        start=Position(line, text.index("%%%") + 2),
+        end=Position(line, len(text)),
+    )
+    assert resp.items
+    for item in resp.items:
+        assert isinstance(item.text_edit, TextEdit)
+        assert item.text_edit.range == expected_range
+
+    items = {item.label: item for item in resp.items}
+    assert expected_label in items
+    assert isinstance((text_edit := items[expected_label].text_edit), TextEdit)
+    assert text_edit.new_text == expected_new_text
+
+
+@pytest.mark.parametrize("client_server", [None, "Code"], indirect=True)
+@pytest.mark.parametrize("section_line", [1, _ESCAPED_PERCENT_FIRST_LINE])
+@pytest.mark.parametrize(
+    "text,typed,prefix",
+    [("%B", "%B", "%"), ("%{B}", "%{B", "%{"), ("%{?B}", "%{?B", "%{?")],
+)
+def test_autocomplete_macro_triggered_by_tag_letter(
+    client_server: CLIENT_SERVER_T,
+    section_line: int,
+    text: str,
+    typed: str,
+    prefix: str,
+) -> None:
+    """The first letters of tags are trigger characters, but after a % only
+    macros must be offered and the % must not be dropped.
+
+    """
+    client, _server = client_server
+    server = cast(RpmSpecLanguageServer, _server)
+    server.macros.extend(
+        Macro(name, "", "", MacroLevel.GLOBAL, True) for name in ("Bar_x", "bar_x")
+    )
+    # valid both in the preamble and in %build, even if the macro is empty
+    leading = "URL: x"
+    spec_lines = _HELLO_SPEC.splitlines()
+    spec_lines.insert(section_line, leading + text)
+    open_spec_file(
+        client, (path := "/home/me/specs/hello_world.spec"), "\n".join(spec_lines)
+    )
+    sleep(_SLEEP_TIMEOUT)
+
+    end = len(leading + typed)
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=Position(line=section_line, character=end),
+            context=CompletionContext(
+                trigger_character="B",
+                trigger_kind=CompletionTriggerKind.TriggerCharacter,
+            ),
+        ),
+    ).result()
+
+    assert isinstance(resp, CompletionList)
+    assert resp.is_incomplete
+
+    new_texts = set()
+    for item in resp.items:
+        assert isinstance(item.text_edit, TextEdit)
+        assert item.text_edit.range == Range(
+            start=Position(section_line, len(leading)),
+            end=Position(section_line, end),
+        )
+        assert item.text_edit.new_text.startswith(prefix)
+        new_texts.add(item.text_edit.new_text)
+
+    assert f"{prefix}Bar_x" in new_texts
+    # macro names are case-sensitive
+    assert all(text.startswith(f"{prefix}B") for text in new_texts)
+    assert not {item.label for item in resp.items} & set(server.auto_complete_data.tags)
+
+
+def _complete_line_in_build(
+    client: LanguageServer, line: str, character: int
+) -> CompletionList:
+    """Request completions in ``line`` inserted into %build"""
+    line_no = _ESCAPED_PERCENT_FIRST_LINE
+    spec_lines = _HELLO_SPEC.splitlines()
+    open_spec_file(
+        client, (path := "/home/me/specs/hello_world.spec"), "\n".join(spec_lines)
+    )
+    # the line under test can be an unfinished macro, which rpm cannot parse:
+    # like in an editor, it only appears after the valid spec has been opened
+    spec_lines.insert(line_no, line)
+    client.protocol.notify(
+        TEXT_DOCUMENT_DID_CHANGE,
+        DidChangeTextDocumentParams(
+            text_document=VersionedTextDocumentIdentifier(
+                version=1, uri=f"file://{path}"
+            ),
+            content_changes=[
+                TextDocumentContentChangeWholeDocument(text="\n".join(spec_lines))
+            ],
+        ),
+    )
+    sleep(_SLEEP_TIMEOUT)
+
+    resp = client.protocol.send_request(
+        TEXT_DOCUMENT_COMPLETION,
+        CompletionParams(
+            text_document=TextDocumentIdentifier(uri=f"file://{path}"),
+            position=Position(line=line_no, character=character),
+        ),
+    ).result()
+    assert isinstance(resp, CompletionList)
+    return resp
+
+
+@pytest.mark.parametrize(
+    "prefix,sections_offered",
+    [("%", True), ("%?", False), ("%!?", False), ("%{", False), ("%{?", False)],
+)
+def test_autocomplete_sections_only_after_plain_percent(
+    client_server: CLIENT_SERVER_T, prefix: str, sections_offered: bool
+) -> None:
+    client, _ = client_server
+    resp = _complete_line_in_build(client, f"echo {prefix}", len(f"echo {prefix}"))
+
+    labels = {item.label for item in resp.items}
+    assert "%_bindir" in labels
+    for name in ("%build", "%prep", "%if", "%endif"):
+        assert (name in labels) == sections_offered
+
+
+def test_autocomplete_macros_case_sensitive(client_server: CLIENT_SERVER_T) -> None:
+    client, _ = client_server
+    assert _complete_line_in_build(client, "%_bin", 5).items
+
+    resp = _complete_line_in_build(client, "%_BIN", 5)
+    assert not resp.items
+    # the client has to ask again once the user corrects the case
+    assert resp.is_incomplete
+
+
+@pytest.mark.parametrize(
+    "before,after,new_text",
+    [
+        # unclosed => closed by the completion
+        ("%{_bin", "", "%{_bindir}"),
+        ("%{?_bin", "/foo", "%{?_bindir}"),
+        ("%{_bin", "/%{name}", "%{_bindir}"),
+        # already closed, e.g. by the editor
+        ("%{_bin", "}", "%{_bindir"),
+        ("%{?_bin", ":%{name}}", "%{?_bindir"),
+        # inside of a name, a brace would split it
+        ("%{_bin", "dir", "%{_bindir"),
+        # nothing to close
+        ("%_bin", "", "%_bindir"),
+        ("%?_bin", "", "%?_bindir"),
+    ],
+)
+def test_autocomplete_closes_brace(
+    client_server: CLIENT_SERVER_T, before: str, after: str, new_text: str
+) -> None:
+    client, _ = client_server
+    resp = _complete_line_in_build(client, before + after, len(before))
+
+    items = {item.label: item for item in resp.items}
+    assert isinstance((text_edit := items["%_bindir"].text_edit), TextEdit)
+    assert text_edit.new_text == new_text
+
+
+@pytest.mark.parametrize(
+    "path,position",
+    [
+        # not open in the client and not readable from disk
+        ("/nonexistent/not_open.spec", Position(line=0, character=2)),
+        # behind the end of the document
+        ("/home/me/specs/hello_world.spec", Position(line=1000, character=2)),
+    ],
+)
+def test_completion_token_document_out_of_sync(
+    client_server: CLIENT_SERVER_T, path: str, position: Position
+) -> None:
+    client, _server = client_server
+    server = cast(RpmSpecLanguageServer, _server)
+    open_spec_file(client, "/home/me/specs/hello_world.spec", _HELLO_SPEC)
+    sleep(_SLEEP_TIMEOUT)
+
+    assert server.completion_token_at(
+        TextDocumentIdentifier(uri=f"file://{path}"), position
+    ) == CompletionToken(prefix="", word="", range=Range(start=position, end=position))
 
 
 @pytest.mark.parametrize(
